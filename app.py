@@ -67,6 +67,7 @@ from store import (
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
 from imgbed import ImgbedClient, ImgbedError
 from proxy import normalize_server, request_proxy_context, split_proxy_url
+from proxy_pool import ProxyPool
 from thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
                         source_version, video_thumbnail)
 
@@ -263,13 +264,26 @@ GEN_LOCK = ConcurrencyLock(limit=CFG.max_concurrency)
 ACCOUNT_POOL = AccountPoolManager(store)
 IMAGE_TASK_LOCK = threading.Lock()
 QUEUE_POLICY = QueuePolicy(os.path.join(CFG.data_dir, "generation-queue.json"))
+PROXY_POOL = ProxyPool(os.path.join(CFG.data_dir, "proxy-pool.json"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _effective_proxy(account: dict):
+    """账号自己的代理优先；没设代理时回落到代理池（按账号固定分配）。"""
+    own = account.get("proxy")
+    if own:
+        return own
+    try:
+        return PROXY_POOL.pick_for(account.get("id"))
+    except Exception:  # noqa: BLE001 - 代理池异常不能阻断生成
+        log.warning("【代理池】分配失败，本次直连: %s", account.get("id"))
+        return None
 
 
 def _bind_account_proxy(account: dict):
     """Pin the selected account's route for the whole operation, including retries."""
     if hasattr(engine, "_ensure_local"):
-        engine._ensure_local().proxy_snapshot = copy.deepcopy(account.get("proxy")) or None
+        engine._ensure_local().proxy_snapshot = copy.deepcopy(_effective_proxy(account)) or None
 
 
 def _clear_account_proxy():
@@ -284,7 +298,22 @@ def _account_proxy(account: dict):
         local = engine._ensure_local()
         if hasattr(local, "proxy_snapshot"):
             return local.proxy_snapshot
-    return account.get("proxy")
+    return _effective_proxy(account)
+
+
+def _decorate_pool_proxy(items: list[dict]) -> list[dict]:
+    """给账号列表补一个 pool_proxy（只对没单独设代理的账号），前端据此显示实际出口。"""
+    out = []
+    for item in items:
+        item = dict(item)
+        if not item.get("proxy"):
+            node = PROXY_POOL.peek_for(item.get("id"))
+            if node:
+                item["pool_proxy"] = {"server": node["server"],
+                                      "username": node.get("username", ""),
+                                      "has_password": bool(node.get("password"))}
+        out.append(item)
+    return out
 
 
 @contextmanager
@@ -2625,7 +2654,7 @@ def _clear_media_thumbnail(name: str):
 def admin_status(_=Depends(auth)):
     base = _public_base()
     return {
-        "accounts": store.list_accounts(),
+        "accounts": _decorate_pool_proxy(store.list_accounts()),
         "stats": store.stats(),
         "generation_queue": QUEUE_POLICY.settings(),
         "tasks": store.list_tasks(20),
@@ -2647,7 +2676,7 @@ def admin_status(_=Depends(auth)):
 # ------------------------- 管理：账号池 -------------------------
 @app.get("/admin/accounts")
 def list_accounts(_=Depends(auth)):
-    return {"accounts": store.list_accounts(), "stats": store.stats()}
+    return {"accounts": _decorate_pool_proxy(store.list_accounts()), "stats": store.stats()}
 
 
 @app.post("/admin/accounts")
@@ -2786,6 +2815,7 @@ def del_account(aid: str, _=Depends(auth)):
         raise HTTPException(404, "账号不存在")
     with ACCOUNT_POOL.cond:
         _PROXY_TEST_RECEIPTS.pop(aid, None)
+    PROXY_POOL.drop(aid)
     return {"deleted": True, "id": aid}
 
 
@@ -3075,6 +3105,97 @@ def test_imgbed(req: ImgbedSettings | None = Body(default=None), _=Depends(auth)
         deleted = False
     return {"ok": True, "url": result.get("url"), "deleted": deleted,
             "message": "图床测试通过：上传成功" + ("，探针已删除" if deleted else "（探针未能删除，可到管理面板手动删）")}
+
+
+# ------------------------- 管理：代理池 -------------------------
+class ProxyPoolNode(BaseModel):
+    id: str = ""
+    label: str = ""
+    server: str = ""
+    username: str = ""
+    password: str | None = None
+    enabled: bool = True
+
+
+class ProxyPoolSettings(BaseModel):
+    strategy: str = "off"
+    nodes: list[ProxyPoolNode] = Field(default_factory=list)
+
+
+def _merge_saved_proxy_secrets(nodes: list[dict]) -> list[dict]:
+    """节点带 id 但没回传密码时，用池里已保存的密码补齐（前端不回显密码）。"""
+    saved = {str(n.get("id") or ""): n for n in PROXY_POOL.state()["nodes"]}
+    out = []
+    for raw in nodes:
+        node = dict(raw)
+        prev = saved.get(str(node.get("id") or ""))
+        if prev and not node.get("password"):
+            node["password"] = prev.get("password", "")
+        out.append(node)
+    return out
+
+
+def _test_one_proxy(raw: dict) -> dict:
+    import ipaddress
+    import requests
+    result = {"server": str(raw.get("server") or ""), "ok": False,
+              "exit_ip": None, "error": ""}
+    try:
+        merged = split_proxy_url({"server": result["server"],
+                                  "username": raw.get("username") or "",
+                                  "password": raw.get("password") or ""})
+        proxy = {"server": normalize_server(str(merged.get("server") or "")),
+                 "username": str(merged.get("username") or ""),
+                 "password": str(merged.get("password") or "")}
+        result["server"] = proxy["server"]
+    except ValueError as exc:
+        result["error"] = str(exc)
+        return result
+    try:
+        with request_proxy_context(proxy) as proxy_options, requests.Session() as session:
+            session.trust_env = False
+            response = session.get("https://api.ipify.org?format=json",
+                                   timeout=(5, 12), allow_redirects=False, **proxy_options)
+        if response.status_code != 200:
+            raise RuntimeError(f"出口检测 HTTP {response.status_code}（检查代理/认证）")
+        result["exit_ip"] = str(ipaddress.ip_address(response.json()["ip"]))
+        result["ok"] = True
+    except Exception as exc:  # noqa: BLE001 - 返回给前端展示
+        result["error"] = (str(exc) or exc.__class__.__name__)[:200]
+    return result
+
+
+@app.get("/admin/proxy-pool")
+def get_proxy_pool(_=Depends(auth)):
+    return PROXY_POOL.public_state()
+
+
+@app.put("/admin/proxy-pool")
+def set_proxy_pool(req: ProxyPoolSettings, _=Depends(auth)):
+    try:
+        state = PROXY_POOL.replace(req.strategy, [n.model_dump() for n in req.nodes])
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"ok": True, **state, "message": "代理池已保存"}
+
+
+@app.post("/admin/proxy-pool/test")
+def test_proxy_pool(req: ProxyPoolSettings | None = Body(default=None), _=Depends(auth)):
+    """测试代理池节点出口（IPv4 出口探测，不走 muse 会话）。"""
+    nodes: list[dict] = []
+    if req is not None and req.nodes:
+        nodes = _merge_saved_proxy_secrets([n.model_dump() for n in req.nodes])
+    else:
+        saved = PROXY_POOL.state()["nodes"]
+        nodes = [{"id": n.get("id", ""), "server": n.get("server", ""),
+                  "username": n.get("username", ""),
+                  "password": n.get("password", "")} for n in saved]
+    if not nodes:
+        raise HTTPException(400, "代理池里还没有节点，先添加再测试")
+    results = [_test_one_proxy(node) for node in nodes]
+    passed = sum(1 for r in results if r["ok"])
+    return {"ok": passed == len(results), "results": results,
+            "count": len(results), "passed": passed}
 
 
 # ------------------------- 管理：Cookie 获取 -------------------------
@@ -3482,7 +3603,7 @@ REPO_URL = f"https://github.com/{REPO_SLUG}"
 MANAGED_DEPLOYMENT = os.environ.get("MUSE2API_MANAGED_DEPLOYMENT", "0") == "1"
 TRACKED_REPO_PATHS = [
     "app.py", "engine.py", "store.py", "cdp.py", "config.py", "proxy.py",
-    "generation_timing.py", "thumbnails.py", "imgbed.py",
+    "generation_timing.py", "thumbnails.py", "imgbed.py", "proxy_pool.py",
     "GENERATION_QUEUE.md", "VERSION_REPORTING.md",
     "admin.html", "README.md", "version.json", "requirements.txt",
     "Dockerfile", "docker-compose.yml", ".env.example", ".gitignore",

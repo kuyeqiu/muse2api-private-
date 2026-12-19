@@ -140,7 +140,7 @@ async function loadPool(){
                   : '';
       const miss = a.essential_ok ? '' : ' <span class="badge bad" title="缺少核心 cookie，无法生成">缺核心</span>';
       return `<tr>
-        <td><b>${esc(a.label)}</b><div class="mono ellip proxy-summary" title="${esc(a.proxy?.server || '默认网络')}">${esc(a.proxy?.server || '默认网络')}</div>${proxyStatus(a)}</td>
+        <td><b>${esc(a.label)}</b><div class="mono ellip proxy-summary" title="${esc(a.proxy?.server || (a.pool_proxy?.server ? '代理池: ' + a.pool_proxy.server : '默认网络'))}">${esc(a.proxy?.server || (a.pool_proxy ? '池: ' + a.pool_proxy.server : '默认网络'))}</div>${proxyStatus(a)}</td>
         <td class="mono">${esc(a.id)}</td>
         <td>${badge}${cool}${miss}</td>
         <td>${expiryBadge(a)}</td>

@@ -1546,6 +1546,39 @@ t = requests.post(<span class="s">"BASE/v1/videos"</span>, json={<span class="s"
         </form>
       </div>
 
+      <div class="card" id="proxyPoolPanel">
+        <h3>
+          <svg class="h-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a15 15 0 0 1 0 18a15 15 0 0 1 0-18z"/></svg>
+          代理池（按账号稳定分配）
+        </h3>
+        <div class="hint">
+          账号没有单独设置代理时，从池里按账号固定分配一个出口：同一账号始终走同一 IP，
+          避免频繁换出口触发风控；账号自己的代理优先。每行一个，支持
+          <code>http://user:pass@host:port</code>、<code>socks5://user:pass@host:port</code>。
+        </div>
+        <form id="proxyPoolForm" onsubmit="event.preventDefault();saveProxyPool()">
+          <div class="field-stack">
+            <div>
+              <label for="proxyPoolStrategy">模式</label>
+              <select id="proxyPoolStrategy">
+                <option value="off">关闭（未设代理的账号直连）</option>
+                <option value="sticky">按账号稳定分配（推荐）</option>
+              </select>
+            </div>
+            <div>
+              <label for="proxyPoolNodes">代理列表（每行一个）</label>
+              <textarea id="proxyPoolNodes" rows="5" spellcheck="false"
+                        placeholder="http://user:pass@1.2.3.4:8080&#10;socks5://user:pass@5.6.7.8:1080"></textarea>
+            </div>
+            <div class="hint" id="proxyPoolStatus" style="margin:0"></div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button id="proxyPoolSave" type="submit">保存代理池</button>
+              <button id="proxyPoolTest" type="button" class="ghost" onclick="testProxyPool()">测试出口</button>
+            </div>
+          </div>
+        </form>
+      </div>
+
     </div>
   </section>
 </main>
@@ -2455,7 +2488,7 @@ document.querySelectorAll('nav.tabs button').forEach(b => {
     $('tab-' + b.dataset.t).classList.add('active');
     if (b.dataset.t === 'tasks') loadTasks();
     if (b.dataset.t === 'media') loadMedia();
-    if (b.dataset.t === 'settings') loadImgbed();
+    if (b.dataset.t === 'settings') { loadImgbed(); loadProxyPool(); }
     if (b.dataset.t === 'cookie') $('cmdText').textContent = buildCmd($('inBase').value);
   };
 });
@@ -2624,6 +2657,100 @@ async function testImgbed() {
   }
 }
 
+/* ================= 代理池（按账号稳定分配） ================= */
+let proxyPoolState = null;
+let proxyPoolLoaded = false;
+
+function proxyPoolFill() {
+  if (!proxyPoolState || !$('proxyPoolNodes')) return;
+  if (!proxyPoolLoaded) {
+    $('proxyPoolStrategy').value = proxyPoolState.strategy === 'sticky' ? 'sticky' : 'off';
+    // 密码不回显：有用户名就拼 user@host，保存时后端按 id 补回密码
+    $('proxyPoolNodes').value = (proxyPoolState.nodes || []).map(n => {
+      if (!n.username) return n.server;
+      return n.server.replace('://', '://' + encodeURIComponent(n.username) + '@');
+    }).join('\n');
+    proxyPoolLoaded = true;
+  }
+  const p = $('proxyPoolStatus');
+  if (proxyPoolState.enabled) {
+    const bad = (proxyPoolState.nodes || []).length
+      ? '' : '（还没有节点，未设代理的账号暂时直连）';
+    p.innerHTML = '当前：<b style="color:var(--ok)">已启用</b> · ' +
+      (proxyPoolState.nodes || []).length + ' 个节点' +
+      (proxyPoolState.assigned_accounts ? ' · 已分配 ' + proxyPoolState.assigned_accounts + ' 个账号' : '') +
+      bad;
+  } else {
+    p.innerHTML = '当前：未启用（未单独设置代理的账号走直连）';
+  }
+}
+
+async function loadProxyPool(force) {
+  if (!$('proxyPoolPanel')) return;
+  try {
+    if (force) proxyPoolLoaded = false;
+    proxyPoolState = await api('/admin/proxy-pool');
+    proxyPoolFill();
+  } catch (e) {
+    if ($('proxyPoolStatus') && authOK !== false) $('proxyPoolStatus').textContent = e.message;
+  }
+}
+
+function proxyPoolNodesFromText() {
+  const lines = ($('proxyPoolNodes').value || '').split('\n').map(s => s.trim()).filter(Boolean);
+  const saved = (proxyPoolState && proxyPoolState.nodes) || [];
+  return lines.map(line => {
+    const bare = line.replace(/\/\/[^@/]*@/, '//');
+    const prev = saved.find(n => n.server === bare || n.server === line);
+    const node = { server: line };
+    if (prev && prev.id) node.id = prev.id;
+    return node;
+  });
+}
+
+async function saveProxyPool() {
+  const btn = $('proxyPoolSave');
+  btn.disabled = true;
+  try {
+    const body = { strategy: $('proxyPoolStrategy').value, nodes: proxyPoolNodesFromText() };
+    const d = await api('/admin/proxy-pool', { method: 'PUT', body: JSON.stringify(body) });
+    proxyPoolState = d;
+    proxyPoolLoaded = false;
+    proxyPoolFill();
+    toast(d.message || '代理池已保存', 'ok');
+  } catch (e) {
+    toast(e.message, 'bad');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function testProxyPool() {
+  const btn = $('proxyPoolTest');
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '测试中…';
+  try {
+    const body = { strategy: $('proxyPoolStrategy').value, nodes: proxyPoolNodesFromText() };
+    const d = await api('/admin/proxy-pool/test', { method: 'POST', body: JSON.stringify(body) });
+    const bad = (d.results || []).filter(r => !r.ok);
+    if (!bad.length) {
+      $('proxyPoolStatus').innerHTML = '测试通过：' + d.passed + '/' + d.count + ' 个节点可用' +
+        '（出口 ' + (d.results[0] && d.results[0].exit_ip ? esc(d.results[0].exit_ip) : '—') + '）';
+      toast('代理池测试通过 ' + d.passed + '/' + d.count, 'ok');
+    } else {
+      $('proxyPoolStatus').textContent = '测试：' + d.passed + '/' + d.count +
+        ' 通过；失败 → ' + bad.map(r => r.server + '：' + r.error).join(' | ').slice(0, 300);
+      toast('有 ' + bad.length + ' 个节点测试失败', 'bad');
+    }
+  } catch (e) {
+    toast(e.message, 'bad');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+}
+
 /* ================= 额度显示 ================= */
 function fmtCooldownLeft(sec){
   const s = Math.max(0, Number(sec) || 0);
@@ -2766,7 +2893,7 @@ async function loadPool(){
                   : '';
       const miss = a.essential_ok ? '' : ' <span class="badge bad" title="缺少核心 cookie，无法生成">缺核心</span>';
       return `<tr>
-        <td><b>${esc(a.label)}</b><div class="mono ellip proxy-summary" title="${esc(a.proxy?.server || '默认网络')}">${esc(a.proxy?.server || '默认网络')}</div>${proxyStatus(a)}</td>
+        <td><b>${esc(a.label)}</b><div class="mono ellip proxy-summary" title="${esc(a.proxy?.server || (a.pool_proxy?.server ? '代理池: ' + a.pool_proxy.server : '默认网络'))}">${esc(a.proxy?.server || (a.pool_proxy ? '池: ' + a.pool_proxy.server : '默认网络'))}</div>${proxyStatus(a)}</td>
         <td class="mono">${esc(a.id)}</td>
         <td>${badge}${cool}${miss}</td>
         <td>${expiryBadge(a)}</td>
@@ -3698,7 +3825,7 @@ async function loadStatus(){
   }
 }
 
-function refreshAll(){ loadStatus(); loadPool(); loadApikey(); loadRepoStatus(false); if (typeof loadImgbed === 'function') loadImgbed(); }
+function refreshAll(){ loadStatus(); loadPool(); loadApikey(); loadRepoStatus(false); if (typeof loadImgbed === 'function') loadImgbed(); if (typeof loadProxyPool === 'function') loadProxyPool(); }
 
 refreshAll();
 setInterval(() => {
