@@ -161,7 +161,7 @@ async function loadStatus(){
   }
 }
 
-function refreshAll(){ loadStatus(); loadPool(); loadApikey(); loadRepoStatus(false); }
+function refreshAll(){ loadStatus(); loadPool(); loadApikey(); loadRepoStatus(false); if (typeof loadImgbed === 'function') loadImgbed(); }
 
 refreshAll();
 setInterval(() => {

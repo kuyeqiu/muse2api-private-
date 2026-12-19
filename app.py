@@ -2975,9 +2975,106 @@ def _persist_env(key: str, value: str):
     if not found:
         lines.append(f"{key}={value}")
     tmp = path + ".tmp"
+    content = "\n".join(lines).strip() + "\n"
     with open(tmp, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines).strip() + "\n")
-    os.replace(tmp, path)
+        f.write(content)
+    try:
+        os.replace(tmp, path)
+    except OSError:
+        # .env 作为单文件 bind mount 时跨文件系统 rename 会 EXDEV：退回原地覆盖
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+# ------------------------- 管理：图床（imgbed）设置 -------------------------
+class ImgbedSettings(BaseModel):
+    mode: str = "off"
+    url: str = ""
+    key: str | None = None          # 留空表示沿用已保存的 Key
+
+
+def _imgbed_state() -> dict:
+    return {"mode": CFG.imgbed_mode or "off",
+            "url": CFG.imgbed_url,
+            "has_key": bool(CFG.imgbed_key),
+            "enabled": imgbed_enabled(),
+            "timeout": CFG.imgbed_timeout}
+
+
+@app.get("/admin/imgbed")
+def get_imgbed(_=Depends(auth)):
+    return _imgbed_state()
+
+
+@app.put("/admin/imgbed")
+def set_imgbed(req: ImgbedSettings, _=Depends(auth)):
+    mode = (req.mode or "off").strip().lower()
+    if mode not in ("on", "off"):
+        raise HTTPException(400, "mode 只能是 on / off")
+    url = (req.url or "").strip().rstrip("/")
+    key = (req.key or "").strip()
+    if mode == "on":
+        if not url:
+            raise HTTPException(400, "启用图床必须填写 imgbed URL")
+        if not url.startswith(("http://", "https://")):
+            raise HTTPException(400, "imgbed URL 必须以 http:// 或 https:// 开头")
+        if not key and not CFG.imgbed_key:
+            raise HTTPException(400, "启用图床必须填写 imgbed Key")
+    CFG.imgbed_mode = mode
+    CFG.imgbed_url = url
+    if key:
+        CFG.imgbed_key = key
+        _persist_env("MUSE2API_IMGBED_KEY", key)
+    _persist_env("MUSE2API_IMGBED_MODE", mode)
+    _persist_env("MUSE2API_IMGBED_URL", url)
+    return {"ok": True, **_imgbed_state(),
+            "message": "图床设置已保存并立即生效"}
+
+
+# 1x1 透明 PNG，用于测试上传链路
+_PROBE_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
+
+
+@app.post("/admin/imgbed/test")
+def test_imgbed(req: ImgbedSettings | None = Body(default=None), _=Depends(auth)):
+    """测试图床：健康检查 + 上传 1x1 探针并立刻删除，验证 URL 与 Key 都能用。"""
+    url = ((req.url if req and req.url else "") or CFG.imgbed_url).strip().rstrip("/")
+    key = ((req.key if req and req.key else "") or CFG.imgbed_key).strip()
+    if not url:
+        raise HTTPException(400, "未配置 imgbed URL")
+    client = ImgbedClient(url, key, min(60, CFG.imgbed_timeout))
+    if not client.health():
+        raise HTTPException(502, f"图床 /api/health 不通：{url}")
+    probe = os.path.join(CFG.data_dir, "imgbed-probe.png")
+    try:
+        with open(probe, "wb") as f:
+            f.write(_PROBE_PNG)
+        result = client.upload(probe, filename="muse2api-probe.png",
+                               content_type="image/png",
+                               model="muse2api-probe", prompt="imgbed test")
+    except ImgbedError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    finally:
+        try:
+            os.remove(probe)
+        except OSError:
+            pass
+    # 探针用完即删（解析 /i/<day>/<name> 路径）
+    deleted = False
+    try:
+        from urllib.parse import urlparse
+        parts = [p for p in urlparse(str(result.get("url", ""))).path.split("/") if p]
+        if len(parts) >= 3 and parts[0] == "i":
+            deleted = client.delete(parts[1], parts[-1])
+    except Exception:  # noqa: BLE001 - 删不掉不影响测试结论
+        deleted = False
+    return {"ok": True, "url": result.get("url"), "deleted": deleted,
+            "message": "图床测试通过：上传成功" + ("，探针已删除" if deleted else "（探针未能删除，可到管理面板手动删）")}
 
 
 # ------------------------- 管理：Cookie 获取 -------------------------

@@ -60,5 +60,43 @@
           </div>
         </form>
       </div>
+      <div class="card" id="imgbedPanel">
+        <h3>
+          <svg class="h-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15V6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9"/><polyline points="3 15 8.5 10 13 14.5 16 12 21 16"/><circle cx="8.5" cy="7.5" r="1.5"/></svg>
+          图床直传（imgbed v2）
+        </h3>
+        <div class="hint">
+          开启后，每个生成完成的图片/视频都会 <code>POST /upload</code> 直传图床，接口返回的
+          <code>url</code> 直接换成图床签好的直链（New API 等网关可直接拉取）；本地文件仍保留，
+          上传失败会自动回退 <code>/v1/media</code> 本地直链。
+        </div>
+        <form id="imgbedForm" onsubmit="event.preventDefault();saveImgbed()">
+          <div class="field-stack">
+            <div>
+              <label for="imgbedMode">模式</label>
+              <select id="imgbedMode">
+                <option value="off">关闭（返回本地 /v1/media 直链）</option>
+                <option value="on">开启（生成完成直传图床）</option>
+              </select>
+            </div>
+            <div>
+              <label for="imgbedUrl">imgbed URL</label>
+              <input id="imgbedUrl" type="text" autocomplete="off"
+                     placeholder="Docker 部署填 http://host.docker.internal:8320">
+            </div>
+            <div>
+              <label for="imgbedKey">imgbed Key</label>
+              <input id="imgbedKey" type="password" autocomplete="new-password"
+                     placeholder="已配置，留空不修改">
+            </div>
+            <div class="hint" id="imgbedStatus" style="margin:0"></div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button id="imgbedSave" type="submit">保存图床设置</button>
+              <button id="imgbedTest" type="button" class="ghost" onclick="testImgbed()">测试图床</button>
+            </div>
+          </div>
+        </form>
+      </div>
+
     </div>
   </section>

@@ -1508,6 +1508,44 @@ t = requests.post(<span class="s">"BASE/v1/videos"</span>, json={<span class="s"
           </div>
         </form>
       </div>
+      <div class="card" id="imgbedPanel">
+        <h3>
+          <svg class="h-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15V6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9"/><polyline points="3 15 8.5 10 13 14.5 16 12 21 16"/><circle cx="8.5" cy="7.5" r="1.5"/></svg>
+          图床直传（imgbed v2）
+        </h3>
+        <div class="hint">
+          开启后，每个生成完成的图片/视频都会 <code>POST /upload</code> 直传图床，接口返回的
+          <code>url</code> 直接换成图床签好的直链（New API 等网关可直接拉取）；本地文件仍保留，
+          上传失败会自动回退 <code>/v1/media</code> 本地直链。
+        </div>
+        <form id="imgbedForm" onsubmit="event.preventDefault();saveImgbed()">
+          <div class="field-stack">
+            <div>
+              <label for="imgbedMode">模式</label>
+              <select id="imgbedMode">
+                <option value="off">关闭（返回本地 /v1/media 直链）</option>
+                <option value="on">开启（生成完成直传图床）</option>
+              </select>
+            </div>
+            <div>
+              <label for="imgbedUrl">imgbed URL</label>
+              <input id="imgbedUrl" type="text" autocomplete="off"
+                     placeholder="Docker 部署填 http://host.docker.internal:8320">
+            </div>
+            <div>
+              <label for="imgbedKey">imgbed Key</label>
+              <input id="imgbedKey" type="password" autocomplete="new-password"
+                     placeholder="已配置，留空不修改">
+            </div>
+            <div class="hint" id="imgbedStatus" style="margin:0"></div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button id="imgbedSave" type="submit">保存图床设置</button>
+              <button id="imgbedTest" type="button" class="ghost" onclick="testImgbed()">测试图床</button>
+            </div>
+          </div>
+        </form>
+      </div>
+
     </div>
   </section>
 </main>
@@ -2417,6 +2455,7 @@ document.querySelectorAll('nav.tabs button').forEach(b => {
     $('tab-' + b.dataset.t).classList.add('active');
     if (b.dataset.t === 'tasks') loadTasks();
     if (b.dataset.t === 'media') loadMedia();
+    if (b.dataset.t === 'settings') loadImgbed();
     if (b.dataset.t === 'cookie') $('cmdText').textContent = buildCmd($('inBase').value);
   };
 });
@@ -2517,6 +2556,72 @@ async function rotateKey(){
     $('cmdText').textContent = buildCmd($('inBase').value);
     toast('已生成新 Key 并立即生效，本页已自动更新', 'ok');
   }catch(e){ toast('生成失败：' + e.message, 'bad'); }
+}
+
+/* ================= 图床（imgbed v2）设置 ================= */
+let imgbedLoaded = false;
+
+function renderImgbed(d) {
+  if (!d) return;
+  if (!imgbedLoaded) {
+    $('imgbedMode').value = d.mode === 'on' ? 'on' : 'off';
+    $('imgbedUrl').value = d.url || '';
+    imgbedLoaded = true;
+  }
+  $('imgbedKey').placeholder = d.has_key ? '已配置，留空不修改' : '填写图床 Key';
+  $('imgbedStatus').innerHTML = d.enabled
+    ? '当前：<b style="color:var(--ok)">已启用</b>，生成完成直传图床' +
+      (d.url ? '（' + esc(d.url) + '）' : '') + '；失败自动回退本地直链'
+    : '当前：未启用（返回本地 /v1/media 直链）';
+}
+
+async function loadImgbed() {
+  if (!$('imgbedPanel')) return;
+  try {
+    renderImgbed(await api('/admin/imgbed'));
+  } catch (e) {
+    if ($('imgbedStatus') && authOK !== false) $('imgbedStatus').textContent = e.message;
+  }
+}
+
+function imgbedRequestBody() {
+  const body = { mode: $('imgbedMode').value, url: $('imgbedUrl').value.trim() };
+  const key = $('imgbedKey').value.trim();
+  if (key) body.key = key;                 // 留空 = 沿用已保存的 Key
+  return body;
+}
+
+async function saveImgbed() {
+  const btn = $('imgbedSave');
+  btn.disabled = true;
+  try {
+    const d = await api('/admin/imgbed', { method: 'PUT', body: JSON.stringify(imgbedRequestBody()) });
+    imgbedLoaded = false;
+    $('imgbedKey').value = '';
+    renderImgbed(d);
+    toast(d.message || '图床设置已保存', 'ok');
+  } catch (e) {
+    toast(e.message, 'bad');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function testImgbed() {
+  const btn = $('imgbedTest');
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '测试中…';
+  try {
+    const d = await api('/admin/imgbed/test', { method: 'POST', body: JSON.stringify(imgbedRequestBody()) });
+    toast(d.message || '图床测试通过', 'ok');
+    $('imgbedStatus').textContent = d.message || '图床测试通过';
+  } catch (e) {
+    toast(e.message, 'bad');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
 }
 
 /* ================= 额度显示 ================= */
@@ -3593,7 +3698,7 @@ async function loadStatus(){
   }
 }
 
-function refreshAll(){ loadStatus(); loadPool(); loadApikey(); loadRepoStatus(false); }
+function refreshAll(){ loadStatus(); loadPool(); loadApikey(); loadRepoStatus(false); if (typeof loadImgbed === 'function') loadImgbed(); }
 
 refreshAll();
 setInterval(() => {

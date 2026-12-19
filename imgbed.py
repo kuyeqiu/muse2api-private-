@@ -69,3 +69,12 @@ class ImgbedClient:
             return response.status_code == 200
         except requests.RequestException:
             return False
+
+    def delete(self, day: str, name: str) -> bool:
+        try:
+            response = requests.post(
+                f"{self.base_url}/api/delete", json={"day": day, "name": name},
+                headers=self._headers(), timeout=30)
+            return response.status_code == 200
+        except requests.RequestException:
+            return False

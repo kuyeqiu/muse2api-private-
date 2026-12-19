@@ -29,4 +29,6 @@ services:
     volumes:
       # 持久化账号配置、任务日志及媒体文件
       - ./data:/app/data
+      # .env 挂进容器：管理面板保存图床/排队等设置时写回此文件，重启后仍生效
+      - ./.env:/app/.env
     shm_size: '2gb' # 保证 Chromium 渲染多标签页时不因 /dev/shm 耗尽崩溃

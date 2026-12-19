@@ -39,7 +39,10 @@ class StubHandler(BaseHTTPRequestHandler):
             "content_type": self.headers.get("content-type"),
             "body": body,
         }
-        if type(self).status != 200:
+        if self.path == "/api/delete":
+            payload = b'{"ok":true}'
+            self.send_response(200)
+        elif type(self).status != 200:
             payload = b'{"error":"boom"}'
             self.send_response(type(self).status)
         else:
@@ -164,6 +167,37 @@ class ImgbedTest(unittest.TestCase):
         client = ImgbedClient(self.base, "k", timeout=10)
         with self.assertRaises(ImgbedError):
             client.upload(str(self.media / self.name), filename=self.name)
+
+    # ---------- 管理接口：GET / PUT /api 测试 ----------
+    def test_admin_get_put_roundtrip(self):
+        from fastapi import HTTPException
+        d = app.set_imgbed(app.ImgbedSettings(mode="on", url=self.base + "/", key="k-1"), _=None)
+        self.assertTrue(d["ok"])
+        self.assertEqual(d["mode"], "on")
+        self.assertEqual(d["url"], self.base)          # 末尾斜杠被 normalize
+        self.assertTrue(d["has_key"])
+        self.assertTrue(d["enabled"])
+        state = app.get_imgbed(_=None)
+        self.assertEqual(state["mode"], "on")
+        # 留空 key 不覆盖已保存的 key
+        app.set_imgbed(app.ImgbedSettings(mode="on", url=self.base, key=""), _=None)
+        self.assertEqual(app.CFG.imgbed_key, "k-1")
+        # 非法 mode
+        with self.assertRaises(HTTPException):
+            app.set_imgbed(app.ImgbedSettings(mode="weird", url=self.base), _=None)
+        # 开启但没 URL
+        app.CFG.imgbed_key = "k-1"
+        with self.assertRaises(HTTPException):
+            app.set_imgbed(app.ImgbedSettings(mode="on", url="", key=""), _=None)
+
+    def test_admin_test_endpoint_uploads_and_deletes_probe(self):
+        app.CFG.imgbed_mode = "on"
+        app.CFG.imgbed_url = self.base
+        app.CFG.imgbed_key = "k-2"
+        res = app.test_imgbed(req=None, _=None)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["url"], URL)
+        self.assertTrue(res["deleted"])
 
 
 if __name__ == "__main__":
