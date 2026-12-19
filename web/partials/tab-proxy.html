@@ -1,0 +1,71 @@
+  <!-- ==================== 代理池 ==================== -->
+  <section class="tab" id="tab-proxy">
+    <div class="page-head">
+      <div class="page-head-ic" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a15 15 0 0 1 0 18a15 15 0 0 1 0-18z"/></svg>
+      </div>
+      <div>
+        <h1>代理池</h1>
+        <p class="page-sub">代理分组、节点管理、策略轮换与连通性测试。账号自己设置了代理时以账号为准，未设代理的账号走这里的默认出口。</p>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>默认出口 / 备用出口</h3>
+      <div class="hint">默认出口按分组策略给未设代理的账号选节点；默认出口不可用时自动尝试备用出口。</div>
+      <div class="field-stack">
+        <div style="display:flex;gap:12px;flex-wrap:wrap">
+          <div style="flex:1;min-width:220px">
+            <label for="proxyDefaultRef">默认出口</label>
+            <select id="proxyDefaultRef"></select>
+          </div>
+          <div style="flex:1;min-width:220px">
+            <label for="proxyFallbackRef">备用出口（可选）</label>
+            <select id="proxyFallbackRef"></select>
+          </div>
+        </div>
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+          <button type="button" id="proxyDefaultsSave" onclick="saveProxyDefaults()">保存默认出口</button>
+          <span class="hint" id="proxyEffectiveInfo" style="margin:0"></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>代理分组 <span class="tag" id="proxyGroupCount"></span></h3>
+      <div class="hint">
+        策略：<b>按账号固定</b>——同一账号始终走同一节点（muse 推荐）；<b>每次请求随机</b>——每轮请求随机挑节点；
+        <b>按时间窗口轮换</b>——每隔 N 分钟换一个节点；<b>轮询</b>——按顺序轮流用。
+        并发上限 &gt; 0 时，该节点同时占用达到上限后会优先选别的节点。节点地址里的密码不回显，输入 <code>user:pass@host:port</code> 可覆盖密码。
+      </div>
+      <div id="proxyGroups"></div>
+      <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <button type="button" onclick="openNewProxyGroup()">＋ 新建分组</button>
+        <button type="button" class="ghost" onclick="loadProxyView(true)">刷新</button>
+      </div>
+    </div>
+  </section>
+
+  <dialog id="newGroupDialog" class="proxy-dialog" aria-labelledby="newGroupTitle">
+    <form id="newGroupForm" onsubmit="event.preventDefault();createProxyGroup()">
+      <h2 id="newGroupTitle">新建代理分组</h2>
+      <label for="newGroupName">分组名称</label>
+      <input id="newGroupName" type="text" required maxlength="60" placeholder="例如：长效出口" autocomplete="off">
+      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:10px">
+        <div style="flex:1;min-width:160px">
+          <label for="newGroupStrategy">策略</label>
+          <select id="newGroupStrategy"></select>
+        </div>
+        <div style="width:150px">
+          <label for="newGroupRotation">轮换间隔（分钟）</label>
+          <input id="newGroupRotation" type="number" min="0" max="1440" value="30">
+        </div>
+      </div>
+      <label for="newGroupNotes">备注（可选）</label>
+      <input id="newGroupNotes" type="text" maxlength="200" autocomplete="off">
+      <div class="proxy-actions">
+        <button type="button" class="ghost" onclick="closeNewProxyGroup()">取消</button>
+        <button type="submit" id="newGroupSubmit">创建</button>
+      </div>
+    </form>
+  </dialog>

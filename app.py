@@ -268,27 +268,48 @@ PROXY_POOL = ProxyPool(os.path.join(CFG.data_dir, "proxy-pool.json"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
-def _effective_proxy(account: dict):
-    """账号自己的代理优先；没设代理时回落到代理池（按账号固定分配）。"""
+def _resolve_account_proxy(account: dict) -> tuple[dict | None, str | None]:
+    """账号自己的代理优先；否则走代理池默认出口（返回代理与池内节点 key）。"""
     own = account.get("proxy")
     if own:
-        return own
+        return own, None
     try:
-        return PROXY_POOL.pick_for(account.get("id"))
+        return PROXY_POOL.select_for_account(account.get("id"))
     except Exception:  # noqa: BLE001 - 代理池异常不能阻断生成
         log.warning("【代理池】分配失败，本次直连: %s", account.get("id"))
-        return None
+        return None, None
+
+
+def _effective_proxy(account: dict) -> dict | None:
+    return _resolve_account_proxy(account)[0]
 
 
 def _bind_account_proxy(account: dict):
     """Pin the selected account's route for the whole operation, including retries."""
-    if hasattr(engine, "_ensure_local"):
-        engine._ensure_local().proxy_snapshot = copy.deepcopy(_effective_proxy(account)) or None
+    if not hasattr(engine, "_ensure_local"):
+        return
+    local = engine._ensure_local()
+    old_key = getattr(local, "proxy_pool_node", None)
+    if old_key:                       # 重试时会重新绑定，先归还上一轮占用的节点额度
+        PROXY_POOL.release_node(old_key)
+        local.proxy_pool_node = None
+    proxy, key = _resolve_account_proxy(account)
+    local.proxy_snapshot = copy.deepcopy(proxy) or None
+    if key:
+        PROXY_POOL.acquire_node(key)
+        local.proxy_pool_node = key
 
 
 def _clear_account_proxy():
     if hasattr(engine, "_ensure_local"):
         local = engine._ensure_local()
+        key = getattr(local, "proxy_pool_node", None)
+        if key:
+            PROXY_POOL.release_node(key)
+            try:
+                del local.proxy_pool_node
+            except AttributeError:
+                pass
         if hasattr(local, "proxy_snapshot"):
             del local.proxy_snapshot
 
@@ -307,7 +328,10 @@ def _decorate_pool_proxy(items: list[dict]) -> list[dict]:
     for item in items:
         item = dict(item)
         if not item.get("proxy"):
-            node = PROXY_POOL.peek_for(item.get("id"))
+            try:
+                node, _key = PROXY_POOL.peek_for_account(item.get("id"))
+            except Exception:  # noqa: BLE001
+                node = None
             if node:
                 item["pool_proxy"] = {"server": node["server"],
                                       "username": node.get("username", ""),
@@ -3107,95 +3131,214 @@ def test_imgbed(req: ImgbedSettings | None = Body(default=None), _=Depends(auth)
             "message": "图床测试通过：上传成功" + ("，探针已删除" if deleted else "（探针未能删除，可到管理面板手动删）")}
 
 
-# ------------------------- 管理：代理池 -------------------------
-class ProxyPoolNode(BaseModel):
+# ------------------------- 管理：代理池（分组 / 节点 / 测试） -------------------------
+class ProxyReferenceModel(BaseModel):
+    mode: str = "direct"
+    group_id: str = ""
+
+
+class ProxyDefaultsRequest(BaseModel):
+    default_reference: ProxyReferenceModel
+    fallback_reference: ProxyReferenceModel | None = None
+
+
+class ProxyNodeInput(BaseModel):
     id: str = ""
-    label: str = ""
-    server: str = ""
+    name: str = ""
+    url: str = ""
     username: str = ""
     password: str | None = None
     enabled: bool = True
+    concurrency_limit: int = 0
+    notes: str = ""
 
 
-class ProxyPoolSettings(BaseModel):
-    strategy: str = "off"
-    nodes: list[ProxyPoolNode] = Field(default_factory=list)
+class ProxyGroupPatch(BaseModel):
+    id: str = ""
+    name: str = ""
+    strategy: str = "sticky"
+    rotation_interval_minutes: float = 0
+    enabled: bool = True
+    notes: str = ""
+    nodes: list[ProxyNodeInput] | None = None
 
 
-def _merge_saved_proxy_secrets(nodes: list[dict]) -> list[dict]:
-    """节点带 id 但没回传密码时，用池里已保存的密码补齐（前端不回显密码）。"""
-    saved = {str(n.get("id") or ""): n for n in PROXY_POOL.state()["nodes"]}
-    out = []
-    for raw in nodes:
-        node = dict(raw)
-        prev = saved.get(str(node.get("id") or ""))
-        if prev and not node.get("password"):
-            node["password"] = prev.get("password", "")
-        out.append(node)
-    return out
+class ProxyNodeImportRequest(BaseModel):
+    group_id: str
+    text: str = ""
 
 
-def _test_one_proxy(raw: dict) -> dict:
+class ProxyGroupTestRequest(BaseModel):
+    group_id: str = ""
+
+
+class ProxyNodeTestRequest(BaseModel):
+    group_id: str = ""
+    node_id: str = ""
+    url: str = ""
+
+
+def _proxy_checked_at() -> str:
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _probe_proxy(proxy: dict) -> dict:
+    """走代理访问 api.ipify.org 探测出口；统一返回结构，不抛异常。"""
     import ipaddress
     import requests
-    result = {"server": str(raw.get("server") or ""), "ok": False,
-              "exit_ip": None, "error": ""}
-    try:
-        merged = split_proxy_url({"server": result["server"],
-                                  "username": raw.get("username") or "",
-                                  "password": raw.get("password") or ""})
-        proxy = {"server": normalize_server(str(merged.get("server") or "")),
-                 "username": str(merged.get("username") or ""),
-                 "password": str(merged.get("password") or "")}
-        result["server"] = proxy["server"]
-    except ValueError as exc:
-        result["error"] = str(exc)
-        return result
+    started = time.monotonic()
+    result = {"ok": False, "status": 0, "latency_ms": 0, "exit_ip": None,
+              "error": None, "checked_at": _proxy_checked_at()}
     try:
         with request_proxy_context(proxy) as proxy_options, requests.Session() as session:
             session.trust_env = False
             response = session.get("https://api.ipify.org?format=json",
                                    timeout=(5, 12), allow_redirects=False, **proxy_options)
+        result["status"] = int(response.status_code)
         if response.status_code != 200:
-            raise RuntimeError(f"出口检测 HTTP {response.status_code}（检查代理/认证）")
-        result["exit_ip"] = str(ipaddress.ip_address(response.json()["ip"]))
-        result["ok"] = True
-    except Exception as exc:  # noqa: BLE001 - 返回给前端展示
+            result["error"] = f"出口检测 HTTP {response.status_code}（检查代理/认证）"
+        else:
+            result["exit_ip"] = str(ipaddress.ip_address(response.json()["ip"]))
+            result["ok"] = True
+    except Exception as exc:  # noqa: BLE001 - 结果返回给面板展示
         result["error"] = (str(exc) or exc.__class__.__name__)[:200]
+    result["latency_ms"] = int((time.monotonic() - started) * 1000)
     return result
 
 
-@app.get("/admin/proxy-pool")
-def get_proxy_pool(_=Depends(auth)):
-    return PROXY_POOL.public_state()
+def _health_from_probe(result: dict) -> dict:
+    return {"state": "healthy" if result.get("ok") else "unhealthy",
+            "checked_at": result.get("checked_at"),
+            "latency_ms": int(result.get("latency_ms") or 0),
+            "error": None if result.get("ok") else (result.get("error") or "测试失败")[:200],
+            "exit_ip": result.get("exit_ip")}
 
 
-@app.put("/admin/proxy-pool")
-def set_proxy_pool(req: ProxyPoolSettings, _=Depends(auth)):
+def _summarize_proxy_test(results: list[dict]) -> dict:
+    total = len(results)
+    succeeded = sum(1 for r in results if r.get("ok"))
+    failed = total - succeeded
+    max_latency = max([int(r.get("latency_ms") or 0) for r in results] or [0])
+    if total == 0:
+        return {"status": "failed", "tone": "danger", "total": 0, "succeeded": 0,
+                "failed": 0, "max_latency_ms": 0, "label": "无可用节点",
+                "message": "该分组没有启用的节点"}
+    if succeeded == total:
+        status, tone, label = "success", "success", "全部可用"
+    elif succeeded:
+        status, tone, label = "partial", "warning", f"{succeeded}/{total} 可用"
+    else:
+        status, tone, label = "failed", "danger", "全部不可用"
+    return {"status": status, "tone": tone, "total": total, "succeeded": succeeded,
+            "failed": failed, "max_latency_ms": max_latency, "label": label,
+            "message": f"共 {total} 个启用节点，{succeeded} 个通过，{failed} 个失败，最大延迟 {max_latency} ms"}
+
+
+@app.get("/admin/proxy/view")
+def proxy_view(_=Depends(auth)):
+    return PROXY_POOL.view()
+
+
+@app.get("/admin/proxy/runtime")
+def proxy_runtime(_=Depends(auth)):
+    return PROXY_POOL.runtime()
+
+
+@app.post("/admin/proxy/defaults")
+def save_proxy_defaults(req: ProxyDefaultsRequest, _=Depends(auth)):
     try:
-        state = PROXY_POOL.replace(req.strategy, [n.model_dump() for n in req.nodes])
+        PROXY_POOL.save_defaults(req.default_reference.model_dump(),
+                                 req.fallback_reference.model_dump() if req.fallback_reference else None)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return {"ok": True, **state, "message": "代理池已保存"}
+    return {"ok": True, "view": PROXY_POOL.view(), "message": "默认出口已保存"}
 
 
-@app.post("/admin/proxy-pool/test")
-def test_proxy_pool(req: ProxyPoolSettings | None = Body(default=None), _=Depends(auth)):
-    """测试代理池节点出口（IPv4 出口探测，不走 muse 会话）。"""
-    nodes: list[dict] = []
-    if req is not None and req.nodes:
-        nodes = _merge_saved_proxy_secrets([n.model_dump() for n in req.nodes])
+@app.post("/admin/proxy/groups")
+def save_proxy_group(req: ProxyGroupPatch, _=Depends(auth)):
+    try:
+        group = PROXY_POOL.save_group(req.model_dump())
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"ok": True, "group": group, "view": PROXY_POOL.view(),
+            "message": "分组已保存"}
+
+
+@app.delete("/admin/proxy/groups/{group_id}")
+def delete_proxy_group(group_id: str, _=Depends(auth)):
+    try:
+        res = PROXY_POOL.delete_group(group_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"ok": True, **res, "view": PROXY_POOL.view(), "message": "分组已删除"}
+
+
+@app.post("/admin/proxy/nodes/import")
+def import_proxy_nodes(req: ProxyNodeImportRequest, _=Depends(auth)):
+    if not (req.text or "").strip():
+        raise HTTPException(400, "粘贴的代理文本为空")
+    try:
+        result = PROXY_POOL.import_nodes(req.group_id, req.text)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"ok": True, "result": result, "view": PROXY_POOL.view(), "message": "节点导入完成"}
+
+
+@app.post("/admin/proxy/groups/test")
+def test_proxy_group(req: ProxyGroupTestRequest, _=Depends(auth)):
+    group = PROXY_POOL.raw_group(req.group_id)
+    if not group:
+        raise HTTPException(404, "分组不存在")
+    nodes = [n for n in group.get("nodes", []) if n.get("enabled", True)]
+    results: list[dict] = []
+    if nodes:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def run(node: dict) -> dict:
+            return _probe_proxy({"server": node["server"],
+                                 "username": node.get("username", ""),
+                                 "password": node.get("password", "")})
+
+        with ThreadPoolExecutor(max_workers=min(8, len(nodes))) as pool:
+            probes = list(pool.map(run, nodes))
+        for node, probe in zip(nodes, probes):
+            PROXY_POOL.set_health(group["id"], node["id"], _health_from_probe(probe))
+            results.append({"node_id": node["id"], "name": node.get("name", ""),
+                            "server": node["server"], **probe})
+    return {"summary": _summarize_proxy_test(results), "results": results,
+            "view": PROXY_POOL.view()}
+
+
+@app.post("/admin/proxy/test")
+def test_proxy_node(req: ProxyNodeTestRequest, _=Depends(auth)):
+    node = None
+    group = PROXY_POOL.raw_group(req.group_id) if req.group_id else None
+    if req.node_id and group:
+        node = next((n for n in group.get("nodes", []) if n["id"] == req.node_id), None)
+        if not node:
+            raise HTTPException(404, "节点不存在")
+        proxy = {"server": node["server"], "username": node.get("username", ""),
+                 "password": node.get("password", "")}
+    elif req.url:
+        raw = req.url.strip()
+        if "://" not in raw:
+            raw = "http://" + raw
+        try:
+            merged = split_proxy_url({"server": raw, "username": "", "password": ""})
+            proxy = {"server": normalize_server(str(merged.get("server") or "")),
+                     "username": str(merged.get("username") or ""),
+                     "password": str(merged.get("password") or "")}
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
     else:
-        saved = PROXY_POOL.state()["nodes"]
-        nodes = [{"id": n.get("id", ""), "server": n.get("server", ""),
-                  "username": n.get("username", ""),
-                  "password": n.get("password", "")} for n in saved]
-    if not nodes:
-        raise HTTPException(400, "代理池里还没有节点，先添加再测试")
-    results = [_test_one_proxy(node) for node in nodes]
-    passed = sum(1 for r in results if r["ok"])
-    return {"ok": passed == len(results), "results": results,
-            "count": len(results), "passed": passed}
+        raise HTTPException(400, "需要提供 url，或 group_id + node_id")
+    result = _probe_proxy(proxy)
+    if node is not None and group is not None:
+        PROXY_POOL.set_health(group["id"], node["id"], _health_from_probe(result))
+        result.update(group_id=group["id"], node_id=node["id"], name=node.get("name", ""))
+    result["view"] = PROXY_POOL.view()
+    return result
 
 
 # ------------------------- 管理：Cookie 获取 -------------------------

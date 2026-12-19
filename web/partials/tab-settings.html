@@ -98,38 +98,5 @@
         </form>
       </div>
 
-      <div class="card" id="proxyPoolPanel">
-        <h3>
-          <svg class="h-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a15 15 0 0 1 0 18a15 15 0 0 1 0-18z"/></svg>
-          代理池（按账号稳定分配）
-        </h3>
-        <div class="hint">
-          账号没有单独设置代理时，从池里按账号固定分配一个出口：同一账号始终走同一 IP，
-          避免频繁换出口触发风控；账号自己的代理优先。每行一个，支持
-          <code>http://user:pass@host:port</code>、<code>socks5://user:pass@host:port</code>。
-        </div>
-        <form id="proxyPoolForm" onsubmit="event.preventDefault();saveProxyPool()">
-          <div class="field-stack">
-            <div>
-              <label for="proxyPoolStrategy">模式</label>
-              <select id="proxyPoolStrategy">
-                <option value="off">关闭（未设代理的账号直连）</option>
-                <option value="sticky">按账号稳定分配（推荐）</option>
-              </select>
-            </div>
-            <div>
-              <label for="proxyPoolNodes">代理列表（每行一个）</label>
-              <textarea id="proxyPoolNodes" rows="5" spellcheck="false"
-                        placeholder="http://user:pass@1.2.3.4:8080&#10;socks5://user:pass@5.6.7.8:1080"></textarea>
-            </div>
-            <div class="hint" id="proxyPoolStatus" style="margin:0"></div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap">
-              <button id="proxyPoolSave" type="submit">保存代理池</button>
-              <button id="proxyPoolTest" type="button" class="ghost" onclick="testProxyPool()">测试出口</button>
-            </div>
-          </div>
-        </form>
-      </div>
-
     </div>
   </section>
