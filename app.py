@@ -65,6 +65,7 @@ from store import (
     needs_one_tap_renewal,
 )
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
+from imgbed import ImgbedClient, ImgbedError
 from proxy import normalize_server, request_proxy_context, split_proxy_url
 from thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
                         source_version, video_thumbnail)
@@ -1253,6 +1254,43 @@ def media_url(name: str) -> str:
     return f"{base}/v1/media/{name}" if base else f"/v1/media/{name}"
 
 
+def imgbed_enabled() -> bool:
+    """图床直传是否开启（需要 mode=on 且填了 URL）。"""
+    return CFG.imgbed_mode in ("on", "1", "true", "yes") and bool(CFG.imgbed_url)
+
+
+def attach_imgbed(res: dict, *, kind: str = "", model: str = "", prompt: str = "") -> dict | None:
+    """把刚生成的成品直传图床，并在 res 里记下图床直链（幂等）。
+
+    返回图床响应（含 url）；未启用 / 已传过 / 上传失败都返回 None，
+    调用方据此继续用本地 /v1/media 地址兜底——图床故障不能拖垮生成结果。
+    """
+    if not isinstance(res, dict) or res.get("imgbed_url") or not imgbed_enabled():
+        return None
+    path = res.get("path") or os.path.join(CFG.media_dir, res.get("filename") or "")
+    if not res.get("filename") or not os.path.isfile(path):
+        log.warning("【图床】跳过上传：本地成品不存在 %s", path)
+        return None
+    client = ImgbedClient(CFG.imgbed_url, CFG.imgbed_key, CFG.imgbed_timeout)
+    try:
+        result = client.upload(path, filename=res["filename"],
+                               content_type=res.get("mime") or "",
+                               model=model or (f"muse-{kind}" if kind else ""),
+                               prompt=(prompt or "").strip())
+    except ImgbedError as exc:
+        log.warning("【图床】上传失败，回退本地直链: %s", exc)
+        return None
+    except Exception as exc:  # noqa: BLE001 - 图床异常绝不能影响生成结果
+        log.warning("【图床】上传异常，回退本地直链: %s", exc)
+        return None
+    url = str(result.get("url") or "").strip()
+    res["imgbed_url"] = url
+    res["imgbed_name"] = result.get("name") or ""
+    res["imgbed"] = True
+    log.info("【图床】已上传 %s -> %s", res["filename"], url[:100])
+    return result
+
+
 # ------------------------- cookie 解析 -------------------------
 def parse_cookie_text(text: str) -> dict[str, str]:
     """把 `a=1; b=2` / JSON / Set-Cookie 行解析成 dict。"""
@@ -1360,7 +1398,8 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
                     reference_image: str | None = None,
                     reference_images: list[str] | None = None,
-                    on_acquired=None, on_account=None, on_queue=None, on_error=None) -> tuple[dict, str | None]:
+                    on_acquired=None, on_account=None, on_queue=None, on_error=None,
+                    imgbed_model: str = "", imgbed_prompt: str = "") -> tuple[dict, str | None]:
     if not any(a.get("enabled", True) and a.get("cookies") for a in store.accounts):
         raise MuseGenerationError("没有可用的生成账号，请检查账号池")
     queue_timeout = QUEUE_POLICY.settings()["queue_timeout"]
@@ -1373,17 +1412,21 @@ def _run_generation(prompt: str, kind: str, timeout: int,
     if (kind == "video" and not account_id and VIDEO_HEDGE and _overload_recent()
             and _idle_account_count("video") >= 2 and GEN_LOCK.acquire(blocking=False)):
         # Both slots now belong to the two parallel attempts, which release them.
-        return _run_generation_hedged(prompt, kind, timeout, on_progress, reference_image,
-                                      reference_images, on_acquired, on_account, on_queue,
-                                      on_error, queued, queue_timeout)
-    try:
-        return _run_generation_locked(prompt, kind, timeout, account_id,
-                                      on_progress, reference_image, reference_images,
-                                      on_acquired=on_acquired, on_account=on_account,
-                                      on_queue=on_queue, on_error=on_error,
-                                      queued=queued, queue_timeout=queue_timeout)
-    finally:
-        GEN_LOCK.release()
+        res, acc_id = _run_generation_hedged(prompt, kind, timeout, on_progress, reference_image,
+                                             reference_images, on_acquired, on_account, on_queue,
+                                             on_error, queued, queue_timeout)
+    else:
+        try:
+            res, acc_id = _run_generation_locked(prompt, kind, timeout, account_id,
+                                                 on_progress, reference_image, reference_images,
+                                                 on_acquired=on_acquired, on_account=on_account,
+                                                 on_queue=on_queue, on_error=on_error,
+                                                 queued=queued, queue_timeout=queue_timeout)
+        finally:
+            GEN_LOCK.release()
+    # 生成一完成就直传图床（mode=on 时）；失败自动回退本地 /v1/media 直链
+    attach_imgbed(res, kind=kind, model=imgbed_model, prompt=imgbed_prompt or prompt)
+    return res, acc_id
 
 
 def _idle_account_count(kind: str | None = None) -> int:
@@ -1661,8 +1704,12 @@ def models(_=Depends(auth)):
 
 # ------------------------- 生图 -------------------------
 def _image_response(req: ImageRequest, res: dict) -> dict:
-    item = {"revised_prompt": req.prompt, "url": media_url(res["filename"]),
+    local_url = media_url(res["filename"])
+    remote_url = res.get("imgbed_url") or ""
+    item = {"revised_prompt": req.prompt, "url": remote_url or local_url,
             "size": req.size or "auto", "kind": res["kind"], "bytes": res["size"]}
+    if remote_url:
+        item["local_url"] = local_url
     if req.response_format == "b64_json":
         fpath = res.get("path") or os.path.join(CFG.media_dir, res["filename"])
         with open(fpath, "rb") as f:
@@ -1738,13 +1785,19 @@ def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
                 reference_images=reference_images,
                 on_progress=lambda p: store.update_task(tid, progress=p),
                 on_acquired=_on_acquired, on_account=timing.account,
-                on_queue=timing.queued, on_error=timing.error)
+                on_queue=timing.queued, on_error=timing.error,
+                imgbed_model=req.model or "", imgbed_prompt=req.prompt or "")
             # Store only media metadata, not large base64 payloads or reference credentials.
+            remote_url = res.get("imgbed_url") or ""
+            local_url = media_url(res["filename"])
+            meta = {**{k: res[k] for k in ("filename", "size", "kind")},
+                    "url": remote_url or local_url}
+            if remote_url:
+                meta["local_url"] = local_url
             store.update_task(tid, status="completed", progress=100, account=acc_id,
                               **timing.finish(),
-                              url=media_url(res["filename"]),
-                              result={**{k: res[k] for k in ("filename", "size", "kind")},
-                                      "url": media_url(res["filename"])})
+                              url=remote_url or local_url,
+                              result=meta)
         except Exception as exc:  # noqa: BLE001
             store.update_task(tid, status="failed", error=str(exc),
                               **timing.finish())
@@ -1786,7 +1839,8 @@ async def images_generations(req: ImageRequest, _=Depends(auth)):
         return _queue_image(req, prompt, ref_images)
     try:
         res, _acc = await asyncio.to_thread(
-            _run_generation, prompt, "image", timeout, reference_images=ref_images)
+            _run_generation, prompt, "image", timeout, reference_images=ref_images,
+            imgbed_model=req.model or "", imgbed_prompt=req.prompt or "")
     except MuseAuthError as exc:
         raise HTTPException(401, str(exc)) from exc
     except MuseGenerationError as exc:
@@ -1885,7 +1939,8 @@ async def images_edits(request: Request, _=Depends(auth)):
     try:
         res, _acc = await asyncio.to_thread(
             _run_generation, full_prompt, "image", gen_timeout,
-            reference_images=ref_image_data)
+            reference_images=ref_image_data,
+            imgbed_model=req_obj.model or "", imgbed_prompt=req_obj.prompt or "")
     except MuseAuthError as exc:
         raise HTTPException(401, str(exc)) from exc
     except MuseGenerationError as exc:
@@ -1921,15 +1976,20 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
                 store.update_task(task["id"], progress=p)
             res, acc_id = _run_generation(prompt, "video", timeout, on_progress=prog_cb,
                                           reference_images=ref_images, on_acquired=_on_acquired, on_account=timing.account,
-                on_queue=timing.queued, on_error=timing.error)
-            vurl = media_url(res["filename"])
+                on_queue=timing.queued, on_error=timing.error,
+                imgbed_model=req.model or "", imgbed_prompt=req.prompt or "")
+            local_url = media_url(res["filename"])
+            vurl = res.get("imgbed_url") or local_url
+            result = {"url": vurl,
+                      "filename": res["filename"],
+                      "bytes": res["size"], "kind": res["kind"]}
+            if res.get("imgbed_url"):
+                result["local_url"] = local_url
             store.update_task(task["id"], status="completed", progress=100, account=acc_id,
                               **timing.finish(),
                               url=vurl,
                               video={"url": vurl},
-                              result={"url": vurl,
-                                      "filename": res["filename"],
-                                      "bytes": res["size"], "kind": res["kind"]})
+                              result=result)
         except Exception as exc:  # noqa: BLE001
             store.update_task(task["id"], status="failed",
                               **timing.finish(), error=str(exc))
@@ -2579,6 +2639,8 @@ def admin_status(_=Depends(auth)):
                    "video_timeout": CFG.video_timeout,
                    "host": CFG.host, "port": CFG.port,
                    "public_base": base},
+        "imgbed": {"enabled": imgbed_enabled(), "mode": CFG.imgbed_mode,
+                   "url": CFG.imgbed_url, "has_key": bool(CFG.imgbed_key)},
     }
 
 
@@ -3323,7 +3385,8 @@ REPO_URL = f"https://github.com/{REPO_SLUG}"
 MANAGED_DEPLOYMENT = os.environ.get("MUSE2API_MANAGED_DEPLOYMENT", "0") == "1"
 TRACKED_REPO_PATHS = [
     "app.py", "engine.py", "store.py", "cdp.py", "config.py", "proxy.py",
-    "generation_timing.py", "thumbnails.py", "GENERATION_QUEUE.md", "VERSION_REPORTING.md",
+    "generation_timing.py", "thumbnails.py", "imgbed.py",
+    "GENERATION_QUEUE.md", "VERSION_REPORTING.md",
     "admin.html", "README.md", "version.json", "requirements.txt",
     "Dockerfile", "docker-compose.yml", ".env.example", ".gitignore",
     "LICENSE", "extension", "deploy", "tools", "web",

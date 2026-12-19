@@ -7,6 +7,9 @@ services:
     container_name: muse2api
     init: true
     restart: always
+    # 容器内可用 host.docker.internal 访问宿主机上的服务（如本机 imgbed :8320）
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "18610:18610"
     environment:
@@ -18,6 +21,11 @@ services:
       - MUSE2API_IMAGE_TIMEOUT=240
       - MUSE2API_VIDEO_TIMEOUT=600
       - MUSE2API_CHAT_TIMEOUT=300
+      # imgbed v2 图床直传：生成完成后把成品上传图床，响应 url 换成图床直链
+      - MUSE2API_IMGBED_MODE=${MUSE2API_IMGBED_MODE:-off}
+      - MUSE2API_IMGBED_URL=${MUSE2API_IMGBED_URL:-}
+      - MUSE2API_IMGBED_KEY=${MUSE2API_IMGBED_KEY:-}
+      - MUSE2API_IMGBED_TIMEOUT=${MUSE2API_IMGBED_TIMEOUT:-120}
     volumes:
       # 持久化账号配置、任务日志及媒体文件
       - ./data:/app/data

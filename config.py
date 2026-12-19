@@ -138,6 +138,18 @@ class Config:
     media_retention_days: int = field(
         default_factory=lambda: max(0, int(_env("MUSE2API_MEDIA_RETENTION_DAYS", "0"))))
 
+    # imgbed v2 图床（对齐 gpt-api 的 ImgbedClient 协议）：
+    # mode=on 时，每个生成完成的图片/视频直接 POST 到 {imgbed_url}/upload，
+    # 响应里的 url 换成图床签好的直链，方便 New API 等网关直接拉取。
+    imgbed_mode: str = field(
+        default_factory=lambda: _env("MUSE2API_IMGBED_MODE", "off").strip().lower())
+    imgbed_url: str = field(
+        default_factory=lambda: _env("MUSE2API_IMGBED_URL", "").strip())
+    imgbed_key: str = field(
+        default_factory=lambda: _env("MUSE2API_IMGBED_KEY", "").strip())
+    imgbed_timeout: int = field(
+        default_factory=lambda: max(5, int(_env("MUSE2API_IMGBED_TIMEOUT", "120"))))
+
     @property
     def data_dir(self) -> str:
         return os.path.join(self.base_dir, "data")
