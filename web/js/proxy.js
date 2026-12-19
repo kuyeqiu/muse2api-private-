@@ -10,6 +10,21 @@ function pgFindNode(gid, nid) {
 function pgGroupField(gid, field, value) { const g = pgFind(gid); if (g) g[field] = value; }
 function pgNodeField(gid, nid, field, value) { const n = pgFindNode(gid, nid); if (n) n[field] = value; }
 
+function pgStrategyChanged(gid, value) {
+  pgGroupField(gid, 'strategy', value);
+  const on = value === 'time_window';          // 只有「按时间窗口轮换」才用轮换间隔
+  const rot = $('pgrot_' + gid);
+  if (rot) rot.disabled = !on;
+  const lbl = $('pgrotlabel_' + gid);
+  if (lbl) lbl.style.display = on ? '' : 'none';
+}
+function syncNewGroupRotation() {
+  const on = $('newGroupStrategy').value === 'time_window';
+  const rot = $('newGroupRotation');
+  if (rot) rot.disabled = !on;
+  if (rot && rot.parentElement) rot.parentElement.style.opacity = on ? '1' : '.45';
+}
+
 function pgStatus(gid, text) {
   PG_STATUS[gid] = text || '';
   const el = $('pgstatus_' + gid);
@@ -78,11 +93,13 @@ function proxyGroupCardHtml(g) {
         <input type="checkbox" ${g.enabled ? 'checked' : ''}
                onchange="pgGroupField('${g.id}','enabled',this.checked)"> 启用
       </label>
-      <select style="width:180px" onchange="pgGroupField('${g.id}','strategy',this.value)">${strategies}</select>
-      <input type="number" style="width:90px" min="0" max="1440" title="轮换间隔（分钟）"
+      <select style="width:180px" onchange="pgStrategyChanged('${g.id}',this.value)">${strategies}</select>
+      <input type="number" id="pgrot_${g.id}" style="width:90px" min="0" max="1440"
+             title="仅「按时间窗口轮换」策略使用：每隔 N 分钟换一个节点"
              value="${Number(g.rotation_interval_minutes || 0)}"
+             ${g.strategy === 'time_window' ? '' : 'disabled'}
              onchange="pgGroupField('${g.id}','rotation_interval_minutes',Number(this.value||0))">
-      <span class="hint" style="margin:0">分钟</span>
+      <span class="hint" id="pgrotlabel_${g.id}" style="margin:0;${g.strategy === 'time_window' ? '' : 'display:none'}">分钟（轮换间隔）</span>
       <input type="text" style="width:170px" placeholder="备注" value="${esc(g.notes)}"
              oninput="pgGroupField('${g.id}','notes',this.value)">
       ${proxyHealthBadge(g.health || {})}
@@ -283,6 +300,7 @@ function openNewProxyGroup() {
   $('newGroupRotation').value = 30;
   $('newGroupStrategy').innerHTML = (PV.strategies || []).map(s =>
     `<option value="${s.value}" ${s.value === 'sticky' ? 'selected' : ''}>${esc(s.label)}</option>`).join('');
+  syncNewGroupRotation();
   $('newGroupDialog').showModal();
   $('newGroupName').focus();
 }

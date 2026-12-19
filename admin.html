@@ -1486,8 +1486,8 @@ t = requests.post(<span class="s">"BASE/v1/videos"</span>, json={<span class="s"
     <div class="card">
       <h3>代理分组 <span class="tag" id="proxyGroupCount"></span></h3>
       <div class="hint">
-        策略：<b>按账号固定</b>——同一账号始终走同一节点（muse 推荐）；<b>每次请求随机</b>——每轮请求随机挑节点；
-        <b>按时间窗口轮换</b>——每隔 N 分钟换一个节点；<b>轮询</b>——按顺序轮流用。
+        策略：<b>按账号固定</b>——同一账号始终走同一节点（muse 推荐，不轮换）；<b>每次请求随机</b>——每轮请求随机挑节点；
+        <b>按时间窗口轮换</b>——每隔 N 分钟换一个节点（只有这个策略用得到「轮换间隔」）；<b>轮询</b>——按顺序轮流用。
         并发上限 &gt; 0 时，该节点同时占用达到上限后会优先选别的节点。节点地址里的密码不回显，输入 <code>user:pass@host:port</code> 可覆盖密码。
       </div>
       <div id="proxyGroups"></div>
@@ -1506,11 +1506,12 @@ t = requests.post(<span class="s">"BASE/v1/videos"</span>, json={<span class="s"
       <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:10px">
         <div style="flex:1;min-width:160px">
           <label for="newGroupStrategy">策略</label>
-          <select id="newGroupStrategy"></select>
+          <select id="newGroupStrategy" onchange="syncNewGroupRotation()"></select>
         </div>
         <div style="width:150px">
           <label for="newGroupRotation">轮换间隔（分钟）</label>
-          <input id="newGroupRotation" type="number" min="0" max="1440" value="30">
+          <input id="newGroupRotation" type="number" min="0" max="1440" value="30" disabled
+                 title="仅「按时间窗口轮换」策略使用">
         </div>
       </div>
       <label for="newGroupNotes">备注（可选）</label>
@@ -2713,6 +2714,21 @@ function pgFindNode(gid, nid) {
 function pgGroupField(gid, field, value) { const g = pgFind(gid); if (g) g[field] = value; }
 function pgNodeField(gid, nid, field, value) { const n = pgFindNode(gid, nid); if (n) n[field] = value; }
 
+function pgStrategyChanged(gid, value) {
+  pgGroupField(gid, 'strategy', value);
+  const on = value === 'time_window';          // 只有「按时间窗口轮换」才用轮换间隔
+  const rot = $('pgrot_' + gid);
+  if (rot) rot.disabled = !on;
+  const lbl = $('pgrotlabel_' + gid);
+  if (lbl) lbl.style.display = on ? '' : 'none';
+}
+function syncNewGroupRotation() {
+  const on = $('newGroupStrategy').value === 'time_window';
+  const rot = $('newGroupRotation');
+  if (rot) rot.disabled = !on;
+  if (rot && rot.parentElement) rot.parentElement.style.opacity = on ? '1' : '.45';
+}
+
 function pgStatus(gid, text) {
   PG_STATUS[gid] = text || '';
   const el = $('pgstatus_' + gid);
@@ -2781,11 +2797,13 @@ function proxyGroupCardHtml(g) {
         <input type="checkbox" ${g.enabled ? 'checked' : ''}
                onchange="pgGroupField('${g.id}','enabled',this.checked)"> 启用
       </label>
-      <select style="width:180px" onchange="pgGroupField('${g.id}','strategy',this.value)">${strategies}</select>
-      <input type="number" style="width:90px" min="0" max="1440" title="轮换间隔（分钟）"
+      <select style="width:180px" onchange="pgStrategyChanged('${g.id}',this.value)">${strategies}</select>
+      <input type="number" id="pgrot_${g.id}" style="width:90px" min="0" max="1440"
+             title="仅「按时间窗口轮换」策略使用：每隔 N 分钟换一个节点"
              value="${Number(g.rotation_interval_minutes || 0)}"
+             ${g.strategy === 'time_window' ? '' : 'disabled'}
              onchange="pgGroupField('${g.id}','rotation_interval_minutes',Number(this.value||0))">
-      <span class="hint" style="margin:0">分钟</span>
+      <span class="hint" id="pgrotlabel_${g.id}" style="margin:0;${g.strategy === 'time_window' ? '' : 'display:none'}">分钟（轮换间隔）</span>
       <input type="text" style="width:170px" placeholder="备注" value="${esc(g.notes)}"
              oninput="pgGroupField('${g.id}','notes',this.value)">
       ${proxyHealthBadge(g.health || {})}
@@ -2986,6 +3004,7 @@ function openNewProxyGroup() {
   $('newGroupRotation').value = 30;
   $('newGroupStrategy').innerHTML = (PV.strategies || []).map(s =>
     `<option value="${s.value}" ${s.value === 'sticky' ? 'selected' : ''}>${esc(s.label)}</option>`).join('');
+  syncNewGroupRotation();
   $('newGroupDialog').showModal();
   $('newGroupName').focus();
 }

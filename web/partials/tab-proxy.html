@@ -34,8 +34,8 @@
     <div class="card">
       <h3>代理分组 <span class="tag" id="proxyGroupCount"></span></h3>
       <div class="hint">
-        策略：<b>按账号固定</b>——同一账号始终走同一节点（muse 推荐）；<b>每次请求随机</b>——每轮请求随机挑节点；
-        <b>按时间窗口轮换</b>——每隔 N 分钟换一个节点；<b>轮询</b>——按顺序轮流用。
+        策略：<b>按账号固定</b>——同一账号始终走同一节点（muse 推荐，不轮换）；<b>每次请求随机</b>——每轮请求随机挑节点；
+        <b>按时间窗口轮换</b>——每隔 N 分钟换一个节点（只有这个策略用得到「轮换间隔」）；<b>轮询</b>——按顺序轮流用。
         并发上限 &gt; 0 时，该节点同时占用达到上限后会优先选别的节点。节点地址里的密码不回显，输入 <code>user:pass@host:port</code> 可覆盖密码。
       </div>
       <div id="proxyGroups"></div>
@@ -54,11 +54,12 @@
       <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:10px">
         <div style="flex:1;min-width:160px">
           <label for="newGroupStrategy">策略</label>
-          <select id="newGroupStrategy"></select>
+          <select id="newGroupStrategy" onchange="syncNewGroupRotation()"></select>
         </div>
         <div style="width:150px">
           <label for="newGroupRotation">轮换间隔（分钟）</label>
-          <input id="newGroupRotation" type="number" min="0" max="1440" value="30">
+          <input id="newGroupRotation" type="number" min="0" max="1440" value="30" disabled
+                 title="仅「按时间窗口轮换」策略使用">
         </div>
       </div>
       <label for="newGroupNotes">备注（可选）</label>
