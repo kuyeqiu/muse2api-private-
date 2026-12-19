@@ -1881,6 +1881,34 @@ def get_image_task(task_id: str, _=Depends(auth)):
     return out
 
 
+async def _generate_image_recorded(req: "ImageRequest", prompt: str, timeout: int,
+                                   reference_images: list[str]) -> tuple[dict, str | None]:
+    """同步生图也要留一条任务记录（任务记录页可见），成功失败都记。"""
+    task = store.create_task("image", req.prompt)
+    store.update_task(task["id"], api_prompt=prompt, status="processing", progress=10,
+                      started_at=time.time(), queue_elapsed=0.0)
+    t0 = time.monotonic()
+    try:
+        res, acc = await asyncio.to_thread(
+            _run_generation, prompt, "image", timeout, reference_images=reference_images,
+            imgbed_model=req.model or "", imgbed_prompt=req.prompt or "")
+    except Exception as exc:  # noqa: BLE001 - 记录后原样抛出（由调用方转成 HTTP 错误）
+        elapsed = round(time.monotonic() - t0, 1)
+        store.update_task(task["id"], status="failed", error=str(exc),
+                          elapsed=elapsed, total_elapsed=elapsed)
+        raise
+    elapsed = round(time.monotonic() - t0, 1)
+    remote_url = res.get("imgbed_url") or ""
+    local_url = media_url(res["filename"])
+    meta = {**{k: res[k] for k in ("filename", "size", "kind")}, "url": remote_url or local_url}
+    if remote_url:
+        meta["local_url"] = local_url
+    store.update_task(task["id"], status="completed", progress=100, account=acc,
+                      elapsed=elapsed, total_elapsed=elapsed,
+                      url=remote_url or local_url, result=meta)
+    return res, acc
+
+
 @app.post("/v1/images/generations")
 async def images_generations(req: ImageRequest, _=Depends(auth)):
     ref_images = await asyncio.to_thread(
@@ -1891,9 +1919,7 @@ async def images_generations(req: ImageRequest, _=Depends(auth)):
     if req.async_:
         return _queue_image(req, prompt, ref_images)
     try:
-        res, _acc = await asyncio.to_thread(
-            _run_generation, prompt, "image", timeout, reference_images=ref_images,
-            imgbed_model=req.model or "", imgbed_prompt=req.prompt or "")
+        res, _acc = await _generate_image_recorded(req, prompt, timeout, ref_images)
     except MuseAuthError as exc:
         raise HTTPException(401, str(exc)) from exc
     except MuseGenerationError as exc:
@@ -1990,10 +2016,7 @@ async def images_edits(request: Request, _=Depends(auth)):
     if req_obj.async_:
         return _queue_image(req_obj, full_prompt, ref_image_data)
     try:
-        res, _acc = await asyncio.to_thread(
-            _run_generation, full_prompt, "image", gen_timeout,
-            reference_images=ref_image_data,
-            imgbed_model=req_obj.model or "", imgbed_prompt=req_obj.prompt or "")
+        res, _acc = await _generate_image_recorded(req_obj, full_prompt, gen_timeout, ref_image_data)
     except MuseAuthError as exc:
         raise HTTPException(401, str(exc)) from exc
     except MuseGenerationError as exc:
