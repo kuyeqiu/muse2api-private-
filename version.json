@@ -1,17 +1,17 @@
 {
-  "version": "1.6.17",
-  "updated_at": "2026-12-17",
+  "version": "1.6.20",
+  "updated_at": "2026-12-23",
   "repo": "https://github.com/czg86389-hub/muse2api",
   "highlights": [
-    "1.6.17：适配 Meta 12 月 16 日发布的 Muse Video 2 / Muse Image 2。Muse 网页已换成新模型：视频单段 4–30 秒（实测 20 秒、30 秒原样出片，720P / 24fps / 原生音画同步），网关时长范围放开到 4–30 秒（超出自动收紧到边界）；新增官方模型名 muse-video-2.0 / muse-image-2.0（及 muse-video-2 / muse-image-2 别名），与 muse-video / muse-image 走同一条网页通道。",
-    "视频画幅补全：Muse Video 2 支持的 21:9 / 16:9 / 4:3 / 1:1 / 3:4 / 9:16 六种比例都会写进生成指令（以前只认 9:16 与 16:9，1:1 等比例会变成横屏）；size 传 1280x720 这类尺寸时按最接近的比例处理。",
-    "新的素材写法与视频编辑模式：提示词可直接用官方 @Image1 / @Video1 / @Audio1 指代附件（旧的 [图1] / [视频1] 继续可用，附件对照同时给出两种写法）；/v1/videos 新增 video_mode：edit 按要求修改参考视频且不续拍（参考视频自动排第一个附件，解决「换人 / 换装后不认原视频」），extend 接着参考视频结尾往下拍。",
+    "1.6.20：修复多参考图生图/编辑误返参考图或等待超时（#100）+ 单图 [图1]/@Image1 非首帧角色对照与视频/生图强制直出免反问 + 视频轮询选号与周额度真实重置时间冷却（#101/#102）+ 管理台与 Windows 稳定性修复（#103/#104）。",
+    "多参考图查看器隔离与单图标签修复：图片查看器取原图严格限定在弹窗内并排除打开前已挂载的用户气泡参考图，防止 1024x1024 参考图抢占成品或误拉黑真缩略图导致超时（#100）；提示词携带 [图1]/@Image1 时单图也自动生成附件对照而不再强绑第 0 秒首帧，并禁止助手在生成前因台词字速或细节差异停工反问定版。",
+    "视频公平轮转与额度识别（#101/#102）：视频选号改为「最久未用优先（近似轮询），24h 成片数次之」，避免 0 成功异常号粘滞吸单；周额度冷却优先采用账号额度快照的真实 weekly_reset 时间；补齐 video_daily_budget_exhausted 过去 7 天限额报错识别；合入 Windows Git 子进程无黑窗（#103）与导号失败刷新池列表（#104）。",
     "只需更新服务，浏览器扩展保持 1.0.3、油猴脚本保持 1.1.2 无需升级。"
   ],
   "highlights_en": [
-    "1.6.17: support for Meta's Muse Video 2 / Muse Image 2 (released Dec 16). The Muse web app now runs the new models: single video clips of 4–30 s (20 s and 30 s verified, 720p / 24 fps with native audio). The gateway now accepts 4–30 s durations (out-of-range values are clamped) and lists the official model ids muse-video-2.0 / muse-image-2.0 (aliases muse-video-2 / muse-image-2), served by the same web channel as muse-video / muse-image.",
-    "All six Muse Video 2 aspect ratios (21:9 / 16:9 / 4:3 / 1:1 / 3:4 / 9:16) now reach the generation prompt; previously only 9:16 and 16:9 did, so 1:1 requests came back landscape. Pixel sizes such as 1280x720 map to the nearest ratio.",
-    "Official reference tags and video edit mode: prompts may use @Image1 / @Video1 / @Audio1 (legacy [图1] / [视频1] still work; the attachment legend lists both). /v1/videos adds video_mode: edit changes the reference video without continuing it (the reference video is uploaded first, fixing face/outfit swaps that ignored the source video), extend continues from the end of the reference video.",
+    "1.6.20: Fixes multi-reference image edit returning reference images or timing out (#100) + single-image [图1]/@Image1 non-first-frame legend & direct-generation rule + fair LRU video rotation & real weekly_reset cooldown (#101/#102) + Windows & admin UI fixes (#103/#104).",
+    "Multi-reference lightbox isolation & single-reference tags: scopes full-size image extraction strictly to newly mounted dialog images (excluding pre-existing user-bubble reference previews so 1024x1024 inputs never hijack results or blacklist the generated card into timeout, #100); honors [图1]/@Image1 legends even for 1-image prompts without forcing frame-0 I2V, and instructs Muse to generate directly without pausing to ask for script/speech-rate confirmation.",
+    "Fair video rotation & quota detection (#101/#102): orders video account selection by least-recently-used first (preventing 0-success accounts from monopolizing jobs), cools weekly-exhausted accounts until their parsed weekly_reset timestamp when available, recognizes video_daily_budget_exhausted 7-day limit codes, hides git console flashes under pythonw.exe on Windows (#103), and refreshes the pool table on import error (#104).",
     "Update the service only; browser extension 1.0.3 and userscript 1.1.2 are unchanged."
   ]
 }

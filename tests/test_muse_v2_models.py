@@ -79,6 +79,39 @@ def main():
         assert refs == ["vid", "img", "aud"] and kinds == ["video", "image", "audio"]
         print("PASS: video_mode edit / extend instructions and video-first ordering")
 
+        # 6. duration-aware tiered default video timeout
+        assert app.default_video_timeout(None, 420) == 420
+        assert app.default_video_timeout(10, 420) == 420
+        assert app.default_video_timeout(12, 420) == 420
+        assert app.default_video_timeout(15, 420) == 600
+        assert app.default_video_timeout(20, 420) == 600
+        assert app.default_video_timeout(25, 420) == 840
+        assert app.default_video_timeout(30, 420) == 840
+        assert app.default_video_timeout(10, 900) == 900
+        assert "时长严格为 20 秒" in app.build_video_prompt(V(prompt="x", seconds=20))
+        print("PASS: duration-aware tiered video timeouts (420s / 600s / 840s)")
+
+        # 7. >20s Chinese speech triggers sandbox 10-15s segmentation + ffmpeg stitch instruction
+        zh_30_vo = app.build_video_prompt(V(
+            prompt='[镜头1｜0-5s] {品牌女声画外音用中文说：“下午茶怕买到放久发硬的糕点。”}\n[镜头6｜25-30s] {品牌女声画外音用中文说：“把热乎蓬松的咸甜带回家。”}',
+            duration=30, aspect_ratio="9:16"
+        ))
+        assert "长视频中文语音防乱码强制分段规范" in zh_30_vo and "15s+15s" in zh_30_vo
+        zh_15_vo = app.build_video_prompt(V(
+            prompt='[镜头1｜0-5s] {旁白说：“十五秒短片直出即可。”}', duration=15, aspect_ratio="9:16"
+        ))
+        assert "长视频中文语音防乱码强制分段规范" not in zh_15_vo
+        zh_30_mute = app.build_video_prompt(V(
+            prompt="【画面文字规则】画面里不要出现任何字幕、台词文字，台词只用声音说出来。\n航拍雪山云海日出延时摄影，全片无台词，画面中人物不出声，无说话口型，无对白",
+            duration=30, aspect_ratio="16:9"
+        ))
+        assert "长视频中文语音防乱码强制分段规范" not in zh_30_mute
+        en_30 = app.build_video_prompt(V(
+            prompt='Host says: "Welcome back to our 30 second product review!"', duration=30, aspect_ratio="16:9"
+        ))
+        assert "长视频中文语音防乱码强制分段规范" not in en_30
+        print("PASS: >20s Chinese speech sandbox segmentation rule (10-15s + ffmpeg stitch)")
+
 
 if __name__ == "__main__":
     main()
